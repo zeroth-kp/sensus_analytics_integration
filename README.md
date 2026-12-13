@@ -135,6 +135,12 @@ The **Hourly statistics target** option (Settings → Devices & services → Sen
 
 Switching to `live`, or upgrading an entry that never saved this option, does not rebuild older history on its own: the trailing re-sync continues from the last stored total. To rebuild a longer range, take a backup, run `sensus_analytics.export_statistics`, then run `sensus_analytics.sync_statistics` from the oldest date you want rebuilt. The Last Hour Usage sensor no longer receives long-term statistics; for hourly usage charts, use the Daily Usage statistic with an hourly period.
 
+### Backup of the live statistic
+
+The Daily Usage and Last Hour Usage sensors deliberately have no `state_class`: if they had one, Home Assistant's recorder would compile its own statistics for them and collide with the importer. Because of that, **Developer Tools → Statistics** shows "The entity no longer has a state class" for them, and its **Fix issue** dialog offers to delete their statistics. Choose **Close**, not **Delete**. The warning is expected.
+
+With the `live` target, every row the importer writes also goes to a backup statistic, `sensus_analytics:<entry_id>_water_backup`, which that check never flags. The first `live` sync after installing this version copies the whole Daily Usage history into it, including history older than Sensus keeps. If Daily Usage's statistics are deleted anyway, the next update restores every row from the backup before it continues, so the running total carries on instead of starting again from zero. Last Hour Usage has no backup; keep an export if you need its history.
+
 ### Actions
 
 | Action | Writes? | What it does |
@@ -142,7 +148,7 @@ Switching to `live`, or upgrading an entry that never saved this option, does no
 | `sensus_analytics.probe_retention` | no | Returns the oldest day Sensus still has hourly data for. |
 | `sensus_analytics.sync_statistics` | yes | Rewrites the hourly statistic from `start_date` to the most recent settled hour, then verifies it. Returns what was written. |
 | `sensus_analytics.verify_statistics` | no | Checks the statistic from `start_date` onward and returns the first problem found, if any. |
-| `sensus_analytics.export_statistics` | no (writes a file) | Saves every hourly row and the metadata of the Daily Usage, Last Hour Usage and shadow statistics to `<config>/sensus_analytics_exports/` as JSON, in the shape `recorder/import_statistics` accepts, so they can be restored exactly. Returns the file path and per-statistic row counts. |
+| `sensus_analytics.export_statistics` | no (writes a file) | Saves every hourly row and the metadata of the Daily Usage, Last Hour Usage, shadow and backup statistics to `<config>/sensus_analytics_exports/` as JSON, in the shape `recorder/import_statistics` accepts, so they can be restored exactly. Returns the file path and per-statistic row counts. |
 
 All actions take an optional `config_entry_id` to target one account.
 

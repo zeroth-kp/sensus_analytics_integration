@@ -69,7 +69,7 @@ export_statistics:
   name: Export water statistics
   description: >-
     Writes every hourly row and the stored metadata of the Daily Usage, Last
-    Hour Usage and shadow water statistics to a JSON file in the
+    Hour Usage, shadow and backup water statistics to a JSON file in the
     sensus_analytics_exports folder of the configuration directory, in the
     shape recorder/import_statistics accepts. Statistics are not changed. Run
     it before switching statistics_target or rebuilding a long range, so the
