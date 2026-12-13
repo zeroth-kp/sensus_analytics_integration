@@ -10,6 +10,14 @@ written before the oldest day Sensus still has hourly data for.
 The ``statistics_target`` option picks the statistic: ``live`` (the default:
 the Daily Usage sensor's own statistic, keeping its existing metadata) or
 ``shadow`` (a separate external statistic nothing reads).
+
+With the live target, every write also goes to a backup copy, an external
+statistic. The Daily Usage sensor has no ``state_class`` by design (the
+recorder must not compile it), so Home Assistant's statistics check flags it
+and offers to delete its statistics. External statistics are not checked, so
+the backup survives that. Each live sync first seeds the backup from the live
+statistic if it does not exist yet, or restores the live statistic from it if
+the live statistic has lost every row before the sync start.
 """
 
 from __future__ import annotations
@@ -67,6 +75,8 @@ _KNOWN_CONVERSIONS = {("CF", "gal"), ("CF", "CCF"), ("GAL", "gal"), ("GAL", "CCF
 VALUE_PRECISION = 6
 SUM_TOLERANCE = 1e-4
 SHADOW_STATISTIC_NAME = "Sensus Analytics water usage (shadow)"
+BACKUP_STATISTIC_NAME = "Sensus Analytics water usage (backup)"
+EPOCH = datetime(1970, 1, 1, tzinfo=dt_util.UTC)
 
 
 class StatisticsValidationError(Exception):
@@ -268,6 +278,11 @@ def row_start(row: dict[str, Any]) -> datetime:
     return dt_util.utc_from_timestamp(start)
 
 
+def _stored_rows(rows: list[dict[str, Any]]) -> list[tuple[datetime, float, float]]:
+    """Return stored statistics rows as (start, state, sum) tuples."""
+    return [(row_start(row), float(row.get("state") or 0.0), float(row.get("sum") or 0.0)) for row in rows]
+
+
 def check_sum_chain(
     rows: list[dict[str, Any]], anchor_sum: float | None, expected_first_hour: datetime | None
 ) -> VerifyResult:
@@ -316,6 +331,7 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
         self.coordinator = coordinator
         self.entry = coordinator.config_entry
         self.shadow_statistic_id = f"{DOMAIN}:{self.entry.entry_id.lower()}_water_shadow"
+        self.backup_statistic_id = f"{DOMAIN}:{self.entry.entry_id.lower()}_water_backup"
         self._lock = asyncio.Lock()
         self._poll_task: asyncio.Task | None = None
         self._last_clean_fingerprint: tuple | None = None
@@ -382,6 +398,17 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
             name=None if self.is_live else SHADOW_STATISTIC_NAME,
             source="recorder" if self.is_live else DOMAIN,
             statistic_id=self.statistic_id,
+            unit_of_measurement=unit,
+        )
+        return apply_sum_statistic_fields(metadata)
+
+    def build_backup_metadata(self, unit: str) -> StatisticMetaData:
+        """Return the metadata of the live statistic's backup copy."""
+        metadata = StatisticMetaData(
+            has_sum=True,
+            name=BACKUP_STATISTIC_NAME,
+            source=DOMAIN,
+            statistic_id=self.backup_statistic_id,
             unit_of_measurement=unit,
         )
         return apply_sum_statistic_fields(metadata)
@@ -494,6 +521,7 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
         if problem:
             _LOGGER.error("Statistics sync (%s) for %s wrote nothing: %s", reason, self.statistic_id, problem)
             return SyncResult(False, reason, first_hour=start, error=problem)
+        write_backup = await self._async_reconcile_backup(start, unit) if self.is_live else False
 
         cutoff = settled_end(dt_util.utcnow(), self.settle_delay_minutes)
         if start >= cutoff:
@@ -516,7 +544,7 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
         anchor = await self._async_sum_before(start)
         rows = build_sum_rows(hours, values, anchor or 0.0)
         rows.extend(await self._async_rebuild_later_rows(last_hour, rows[-1][2]))
-        self._write_rows(unit, rows)
+        self._write_rows(unit, rows, write_backup=write_backup)
         await self._async_wait_for_commit()
 
         if zero_filled:
@@ -583,19 +611,58 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
             start = max(start, self.local_midnight(floor))
         return start, await self._async_metadata_problem(unit)
 
+    async def _async_stored_metadata(self, statistic_id: str) -> dict[str, Any] | None:
+        stored = await get_instance(self.hass).async_add_executor_job(
+            partial(get_metadata, self.hass, statistic_ids={statistic_id})
+        )
+        return stored[statistic_id][1] if statistic_id in stored else None
+
+    async def _async_reconcile_backup(self, start: datetime, unit: str) -> bool:
+        """Seed the backup from the live statistic, or restore the live statistic from it.
+
+        Returns whether this sync's rows should also be written to the backup.
+        """
+        backup_meta = await self._async_stored_metadata(self.backup_statistic_id)
+        if backup_meta is None:
+            rows = await self._async_read(EPOCH, None, {"state", "sum"})
+            if rows:
+                self._write(self.build_backup_metadata(unit), async_add_external_statistics, _stored_rows(rows))
+                await self._async_wait_for_commit()
+                _LOGGER.info("Seeded %s with %s row(s) from %s", self.backup_statistic_id, len(rows), self.statistic_id)
+            return True
+        if backup_meta.get("unit_of_measurement") != unit:
+            _LOGGER.warning(
+                "Backup statistic %s is stored in %r, not the configured %r; not using or updating it",
+                self.backup_statistic_id,
+                backup_meta.get("unit_of_measurement"),
+                unit,
+            )
+            return False
+        if await self._async_sum_before(start) is not None:
+            return True
+        backup_rows = await self._async_read(EPOCH, None, {"state", "sum"}, self.backup_statistic_id)
+        if not any(row_start(row) < start for row in backup_rows):
+            return True
+        self._write(self.build_metadata(unit), async_import_statistics, _stored_rows(backup_rows))
+        await self._async_wait_for_commit()
+        _LOGGER.warning(
+            "%s had no rows before %s; restored %s row(s) from %s",
+            self.statistic_id,
+            start.isoformat(),
+            len(backup_rows),
+            self.backup_statistic_id,
+        )
+        return True
+
     async def _async_metadata_problem(self, unit: str) -> str | None:
         """Return why writing would conflict with the statistic's stored metadata, if it would.
 
         Writing rows under a different unit than the stored one makes the
         recorder stop compiling that statistic, so refuse instead.
         """
-        statistic_id = self.statistic_id
-        stored = await get_instance(self.hass).async_add_executor_job(
-            partial(get_metadata, self.hass, statistic_ids={statistic_id})
-        )
-        if statistic_id not in stored:
+        meta = await self._async_stored_metadata(self.statistic_id)
+        if meta is None:
             return None
-        _, meta = stored[statistic_id]
         if meta.get("unit_of_measurement") != unit:
             return (
                 f"stored unit {meta.get('unit_of_measurement')!r} does not match the configured unit {unit!r}; "
@@ -605,9 +672,13 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
             return "stored statistic has no sum; refusing to write"
         return None
 
-    def _write_rows(self, unit: str, rows: list[tuple[datetime, float, float]]) -> None:
-        metadata = self.build_metadata(unit)
+    def _write_rows(self, unit: str, rows: list[tuple[datetime, float, float]], *, write_backup: bool = False) -> None:
         write = async_import_statistics if self.is_live else async_add_external_statistics
+        self._write(self.build_metadata(unit), write, rows)
+        if write_backup:
+            self._write(self.build_backup_metadata(unit), async_add_external_statistics, rows)
+
+    def _write(self, metadata: StatisticMetaData, write, rows: list[tuple[datetime, float, float]]) -> None:
         statistics = [StatisticData(start=hour, state=state, sum=total) for hour, state, total in rows]
         for index in range(0, len(statistics), IMPORT_CHUNK_HOURS):
             write(self.hass, metadata, statistics[index : index + IMPORT_CHUNK_HOURS])
@@ -623,15 +694,18 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
         get_instance(self.hass).queue_task(SynchronizeTask(future))
         await future
 
-    async def _async_read(self, start: datetime, end: datetime | None, types: set[str]) -> list[dict[str, Any]]:
+    async def _async_read(
+        self, start: datetime, end: datetime | None, types: set[str], statistic_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        statistic_id = statistic_id or self.statistic_id
         stats = await get_instance(self.hass).async_add_executor_job(
-            statistics_during_period, self.hass, start, end, {self.statistic_id}, "hour", None, types
+            statistics_during_period, self.hass, start, end, {statistic_id}, "hour", None, types
         )
-        return list(stats.get(self.statistic_id, [])) if stats else []
+        return list(stats.get(statistic_id, [])) if stats else []
 
     async def _async_sum_before(self, start: datetime) -> float | None:
         """Return the sum of the last row before ``start``, or None if there is none."""
-        for period_start in (start - timedelta(days=7), dt_util.utc_from_timestamp(0)):
+        for period_start in (start - timedelta(days=7), EPOCH):
             rows = await self._async_read(period_start, start, {"sum"})
             if rows:
                 return float(rows[-1].get("sum") or 0.0)
@@ -652,11 +726,12 @@ class WaterStatisticsImporter:  # pylint: disable=too-many-instance-attributes
     # -- export ----------------------------------------------------------
 
     async def async_export(self) -> ExportResult:
-        """Write the Daily Usage, Last Hour Usage and shadow statistics to a file (no recorder changes)."""
+        """Write the Daily Usage, Last Hour Usage, shadow and backup statistics to a file (no recorder changes)."""
         statistic_ids = [
             self.coordinator.daily_usage_statistic_id(),
             self.coordinator.last_hour_usage_statistic_id(),
             self.shadow_statistic_id,
+            self.backup_statistic_id,
         ]
         async with self._lock:
             return await async_export_statistics(self.hass, statistic_ids, config_entry_id=self.entry.entry_id)

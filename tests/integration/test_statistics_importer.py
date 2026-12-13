@@ -506,6 +506,107 @@ async def test_live_sync_refuses_a_unit_mismatch(env):
     assert await _rows(hass, importer) == before
 
 
+# -- backup of the live statistic ---------------------------------------------
+
+
+async def _seed_pre_floor_history(hass, days=10):
+    """Import one row per day before the floor, the way older history is stored; return the last sum."""
+    rows, total = [], 0.0
+    for day_offset in range(days, 0, -1):
+        day = DATA_FLOOR - timedelta(days=day_offset)
+        total += 100.0
+        rows.append(StatisticData(start=local_day_bounds(day, CHICAGO)[1] - HOUR, state=100.0, sum=total))
+    async_import_statistics(hass, _legacy_metadata(), rows)
+    await async_wait_recording_done(hass)
+    return total
+
+
+async def test_live_sync_writes_the_same_rows_to_the_backup(env):
+    hass, fake, importer, _ = env
+    _set_target(hass, fake, "live")
+    result = await importer.async_sync(POLL_START, reason="live")
+
+    assert result.ok, result
+    live = await _rows(hass, importer)
+    assert live
+    assert await _rows(hass, importer, statistic_id=importer.backup_statistic_id) == live
+    meta = await _metadata(hass, importer.backup_statistic_id)
+    assert meta["source"] == DOMAIN
+    assert meta["name"] == statistics_module.BACKUP_STATISTIC_NAME
+    assert meta["has_sum"] is True
+    assert meta["unit_of_measurement"] == "gal"
+
+
+async def test_the_first_live_sync_seeds_the_backup_with_older_history(env):
+    hass, fake, importer, _ = env
+    await _seed_pre_floor_history(hass)
+    _set_target(hass, fake, "live")
+
+    result = await importer.async_sync(POLL_START, reason="live")
+
+    assert result.ok, result
+    live = await _rows(hass, importer)
+    assert live[0][0] < local_day_bounds(DATA_FLOOR, CHICAGO)[0]
+    assert await _rows(hass, importer, statistic_id=importer.backup_statistic_id) == live
+
+
+async def test_a_cleared_live_statistic_is_restored_from_the_backup(env):
+    hass, fake, importer, _ = env
+    total = await _seed_pre_floor_history(hass)
+    _set_target(hass, fake, "live")
+    assert (await importer.async_sync(datetime(2025, 1, 1, tzinfo=UTC), reason="rebuild")).ok
+    before = await _rows(hass, importer)
+    meta_before = await _metadata(hass, LIVE_STATISTIC_ID)
+    assert before[-1][2] > total
+
+    get_instance(hass).async_clear_statistics([LIVE_STATISTIC_ID])
+    await async_wait_recording_done(hass)
+    assert await _rows(hass, importer) == []
+
+    result = await importer.async_sync(POLL_START, reason="poll")
+
+    assert result.ok, result
+    assert await _rows(hass, importer) == before
+    assert await _metadata(hass, LIVE_STATISTIC_ID) == meta_before
+    assert (await importer.async_verify(datetime(2025, 1, 1, tzinfo=UTC))).ok
+
+
+async def test_a_live_statistic_with_history_is_not_overwritten_from_the_backup(env):
+    hass, fake, importer, _ = env
+    _set_target(hass, fake, "live")
+    assert (await importer.async_sync(POLL_START, reason="first")).ok
+    corrected_hour = POLL_START + 30 * HOUR
+    fake.overrides[corrected_hour] = default_usage(corrected_hour) + 7
+
+    assert (await importer.async_sync(POLL_START + 24 * HOUR, reason="correction")).ok
+
+    live = await _rows(hass, importer)
+    assert next(state for hour, state, _ in live if hour == corrected_hour) == default_usage(corrected_hour) + 7
+    assert await _rows(hass, importer, statistic_id=importer.backup_statistic_id) == live
+
+
+async def test_the_shadow_target_writes_no_backup(env):
+    hass, _fake, importer, _ = env
+    assert (await importer.async_sync(POLL_START, reason="shadow")).ok
+    assert await _metadata(hass, importer.backup_statistic_id) is None
+
+
+async def test_a_backup_in_another_unit_is_neither_used_nor_updated(env):
+    hass, fake, importer, _ = env
+    backup_metadata = importer.build_backup_metadata("CCF")
+    old_row = StatisticData(start=POLL_START - 48 * HOUR, state=1.0, sum=1.0)
+    async_add_external_statistics(hass, backup_metadata, [old_row])
+    await async_wait_recording_done(hass)
+    before = await _rows(hass, importer, statistic_id=importer.backup_statistic_id)
+    _set_target(hass, fake, "live")
+
+    result = await importer.async_sync(POLL_START, reason="live")
+
+    assert result.ok, result
+    assert (await _rows(hass, importer))[0][0] == POLL_START
+    assert await _rows(hass, importer, statistic_id=importer.backup_statistic_id) == before
+
+
 async def test_unknown_target_falls_back_to_live(env):
     hass, fake, importer, _ = env
     _set_target(hass, fake, "everything")
@@ -549,7 +650,7 @@ async def test_export_writes_rows_and_metadata_of_each_existing_statistic(env, t
     result = await importer.async_export()
 
     assert result.ok, result
-    assert result.missing == [LAST_HOUR_STATISTIC_ID]
+    assert result.missing == [LAST_HOUR_STATISTIC_ID, importer.backup_statistic_id]
     assert result.path.startswith(str(tmp_path / statistics_export.EXPORT_DIRECTORY))
     payload = json.loads(open(result.path, encoding="utf-8").read())  # noqa: SIM115
     assert payload["format"] == statistics_export.EXPORT_FORMAT
